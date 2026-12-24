@@ -58,6 +58,7 @@ jobs:
           base_branch: ${{ inputs.base_branch }}
           pr_number: ${{ inputs.pr_number }}
           topic_repo: ${{ inputs.topic_repo }}
+          github_token: ${{ secrets.PAT || github.token }}
           config_ref: ${{ inputs.config_ref }}
           # Fall back explicitly: an input declared with a default is still
           # the empty string when a caller passes one, and an empty -c would

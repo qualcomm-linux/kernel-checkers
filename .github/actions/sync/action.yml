@@ -17,6 +17,9 @@ inputs:
     description: Topic repository
     required: false
     default: qualcomm-linux/kernel-topics
+  github_token:
+    description: Token used to read pull request metadata.
+    required: false
   config_ref:
     description: >
       Ref of qualcomm-linux/kernel-config to read qcom-next.yaml from. Pin this
@@ -99,6 +102,8 @@ runs:
         CONFIG_REF: ${{ inputs.config_ref }}
         TOPIC_REPO: ${{ inputs.topic_repo }}
         TOPIC_BRANCH: ${{ inputs.base_branch }}
+        PR: ${{ inputs.pr_number }}
+        GH_TOKEN: ${{ inputs.github_token }}
       run: |
         set -euo pipefail
 
@@ -109,67 +114,194 @@ runs:
         echo "config_sha=$config_sha" >> "$GITHUB_OUTPUT"
         echo "qcom-next.yaml from qualcomm-linux/kernel-config@${config_sha}"
 
-        override_sha="$(git ls-remote \
-          "https://github.com/${TOPIC_REPO}.git" \
-          "refs/heads/${TOPIC_BRANCH}" | awk '{print $1}')"
-        if [ -z "$override_sha" ]; then
-          echo "ERROR: topic branch '${TOPIC_BRANCH}' was not found in ${TOPIC_REPO}" >&2
-          exit 1
-        fi
-        echo "overriding ${TOPIC_BRANCH} to ${override_sha}"
+        deps_file="topic-dependencies.txt"
+        : > "$deps_file"
+        if [ -n "$PR" ] && [ "$PR" != "0" ]; then
+          python3 <<'PY'
+        import json
+        import os
+        import re
+        import sys
+        import urllib.error
+        import urllib.request
 
-        # Only the topic under test moves to its branch tip; the PR head is
-        # merged on top afterwards. Every other topic stays at the promoted pin
-        # recorded in qcom-next.yaml. Overriding anything else would test
-        # unpromoted work and make the run unreproducible.
+        api_root = "https://api.github.com"
+        repo = os.environ["TOPIC_REPO"]
+        base_pr = str(os.environ["PR"]).strip()
+        primary = os.environ["TOPIC_BRANCH"].strip()
+        token = os.environ.get("GH_TOKEN", "")
+
+        depends_on_re = re.compile(
+            r"^[ \t]*depends-on[ \t]*:(.*)$", re.IGNORECASE | re.MULTILINE
+        )
+        pull_url_re = re.compile(r"/pull/(\d+)")
+
+        def api(path):
+            request = urllib.request.Request(f"{api_root}{path}")
+            request.add_header("Accept", "application/vnd.github+json")
+            request.add_header("X-GitHub-Api-Version", "2022-11-28")
+            if token:
+                request.add_header("Authorization", f"Bearer {token}")
+            with urllib.request.urlopen(request, timeout=60) as response:
+                return json.loads(response.read())
+
+        def parse_depends_on(body):
+            found = []
+            for value in depends_on_re.findall(body or ""):
+                for token_value in re.split(r"[,\s]+", value):
+                    token_value = token_value.strip().strip(".,;:)(<>[]")
+                    if not token_value:
+                        continue
+                    url = pull_url_re.search(token_value)
+                    entry = url.group(1) if url else token_value.lstrip("#")
+                    if entry and entry not in found:
+                        found.append(entry)
+            return found
+
+        try:
+            pull = api(f"/repos/{repo}/pulls/{base_pr}")
+        except (urllib.error.HTTPError, urllib.error.URLError, OSError) as error:
+            print(f"ERROR: could not read PR #{base_pr} from {repo}: {error}", file=sys.stderr)
+            sys.exit(1)
+
+        deps = parse_depends_on(pull.get("body") or "")
+        print(f"declared dependencies: {', '.join(deps) if deps else '<none>'}")
+
+        blocked = []
+        dep_topics = []
+        for dep in deps:
+            if not dep.isdigit():
+                blocked.append((dep, "not a PR number"))
+                continue
+            if dep == base_pr:
+                blocked.append((f"#{dep}", "a PR cannot depend on itself"))
+                continue
+            try:
+                dep_pull = api(f"/repos/{repo}/pulls/{dep}")
+            except (urllib.error.HTTPError, urllib.error.URLError, OSError) as error:
+                blocked.append((f"#{dep}", f"could not be read ({error})"))
+                continue
+            topic = ((dep_pull.get("base") or {}).get("ref") or "").strip()
+            if not dep_pull.get("merged_at"):
+                target = f"`{topic}`" if topic else "its target topic branch"
+                blocked.append((f"#{dep}", f"is not merged into {target} yet"))
+                continue
+            if not topic:
+                blocked.append((f"#{dep}", "has no target topic branch recorded by GitHub"))
+                continue
+            if topic == primary:
+                print(f"dependency #{dep}: same topic branch, already in the tip ({topic})")
+            elif topic not in dep_topics:
+                print(f"dependency #{dep}: merged; using the current branch tip ({topic})")
+                dep_topics.append(topic)
+
+        if blocked:
+            for ref, reason in blocked:
+                print(f"dependency {ref}: BLOCKED: {reason}", file=sys.stderr)
+            sys.exit(1)
+
+        with open("topic-dependencies.txt", "w", encoding="utf-8") as handle:
+            for topic in sorted(dep_topics):
+                handle.write(f"{topic}\n")
+        PY
+        fi
+
+        topics_file="topic-overrides.txt"
+        {
+          printf '%s\n' "$TOPIC_BRANCH"
+          if [ -s "$deps_file" ]; then
+            cat "$deps_file"
+          fi
+        } | sort -u > "$topics_file"
+
+        : > topic-override-shas.jsonl
+        while IFS= read -r override_branch; do
+          [ -z "$override_branch" ] && continue
+          override_sha="$(git ls-remote \
+            "https://github.com/${TOPIC_REPO}.git" \
+            "refs/heads/${override_branch}" | awk '{print $1}')"
+          if [ -z "$override_sha" ]; then
+            echo "ERROR: topic branch '${override_branch}' was not found in ${TOPIC_REPO}" >&2
+            exit 1
+          fi
+          echo "overriding ${override_branch} to ${override_sha}"
+          jq -n --arg branch "$override_branch" --arg sha "$override_sha" \
+            '{($branch): $sha}' >> topic-override-shas.jsonl
+        done < "$topics_file"
+        jq -s 'add' topic-override-shas.jsonl > topic-override-shas.json
+
+        jq -R . < "$deps_file" | jq -s . > topic-dependencies.json
+
+        # The topic under test and every merged dependency move to their branch
+        # tips; the PR head is merged on top afterwards. Every other topic stays
+        # at the promoted pin recorded in qcom-next.yaml.
         CONFIG_IN="kernel-config/qcom-next.yaml" \
         CONFIG_OUT="qcom-next-pr.yaml" \
         PRIMARY_TOPIC="$TOPIC_BRANCH" \
-        OVERRIDE_SHA="$override_sha" python3 <<'PY'
+        OVERRIDES_JSON="topic-override-shas.json" \
+        DEP_TOPICS_JSON="topic-dependencies.json" python3 <<'PY'
+        import json
         import os
         import sys
 
         config_in = os.environ["CONFIG_IN"]
         config_out = os.environ["CONFIG_OUT"]
         primary = os.environ["PRIMARY_TOPIC"]
-        override = os.environ["OVERRIDE_SHA"]
+        with open(os.environ["OVERRIDES_JSON"], encoding="utf-8") as handle:
+            overrides = json.load(handle)
+        with open(os.environ["DEP_TOPICS_JSON"], encoding="utf-8") as handle:
+            dep_topics = json.load(handle)
 
         with open(config_in, encoding="utf-8") as handle:
             lines = handle.readlines()
 
         out = []
         block = []
-        matched = False
+        matched = set()
 
         def flush(topic_block):
-            """Emit one topic block, rewriting it if it is the topic under test."""
-            global matched
+            """Emit one topic block, rewriting it if it is under test."""
             if not topic_block:
                 return
-            is_target = False
+            topic_name = None
             for line in topic_block:
                 stripped = line.strip()
                 for field in ("name:", "branch:"):
                     if stripped.startswith(field):
                         value = stripped.split(":", 1)[1].strip().strip('"')
-                        if value == primary:
-                            is_target = True
+                        if value in overrides:
+                            topic_name = value
                         break
-                if is_target:
+                if topic_name:
                     break
-            if not is_target:
+            if not topic_name:
                 out.extend(topic_block)
                 return
-            matched = True
+            matched.add(topic_name)
+            wrote_depends_on = False
             for line in topic_block:
                 stripped = line.strip()
                 if stripped.startswith("sha:"):
-                    out.append(f"    sha: {override}\n")
+                    out.append(f"    sha: {overrides[topic_name]}\n")
                 elif stripped.startswith("tag:"):
                     # The tip is not tagged, and automerge must not look for one.
                     out.append("    tag: null\n")
+                elif topic_name == primary and stripped.startswith("depends_on:"):
+                    raw_deps = stripped.split(":", 1)[1].strip()
+                    existing_deps = []
+                    if raw_deps.startswith("[") and raw_deps.endswith("]"):
+                        existing_deps = [
+                            dep.strip().strip('"').strip("'")
+                            for dep in raw_deps[1:-1].split(",")
+                            if dep.strip()
+                        ]
+                    combined_deps = sorted(set(existing_deps + dep_topics))
+                    out.append(f"    depends_on: {json.dumps(combined_deps)}\n")
+                    wrote_depends_on = True
                 else:
                     out.append(line)
+            if topic_name == primary and dep_topics and not wrote_depends_on:
+                out.append(f"    depends_on: {json.dumps(dep_topics)}\n")
 
         in_topics = False
         for line in lines:
@@ -187,7 +319,8 @@ runs:
                 out.append(line)
         flush(block)
 
-        if not matched:
+        missing = sorted(set(overrides) - matched)
+        if primary in missing:
             print(
                 f"ERROR: topic '{primary}' was not found in {config_in}. "
                 "A topic branch must be listed in qcom-next.yaml before its "
@@ -195,6 +328,14 @@ runs:
                 file=sys.stderr,
             )
             sys.exit(1)
+        for topic in missing:
+            out.extend([
+                f"  - name: {topic}\n",
+                f"    repo: \"https://github.com/{os.environ.get('TOPIC_REPO', 'qualcomm-linux/kernel-topics')}.git\"\n",
+                f"    branch: {topic}\n",
+                f"    sha: {overrides[topic]}\n",
+                "    depends_on: []\n",
+            ])
 
         with open(config_out, "w", encoding="utf-8") as handle:
             handle.writelines(out)
