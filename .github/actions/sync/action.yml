@@ -367,9 +367,13 @@ runs:
 
           echo "Merging ${ref} (no-commit)..."
           if ! git merge "${ref}" --no-commit; then
-            echo "Merge failed or conflicts detected. Aborting merge." >&2
-            git merge --abort || true
-            return 3
+            if git diff --name-only --diff-filter=U --quiet; then
+              echo "Merge reported conflicts, but rerere resolved them; continuing."
+            else
+              echo "Merge failed or unresolved conflicts remain. Aborting merge." >&2
+              git merge --abort || true
+              return 3
+            fi
           fi
 
           if ! git diff --cached --quiet; then
